@@ -1,54 +1,67 @@
-"""Vercel entry point: hosted Docs Search chatbot.
-
-Vercel's Python runtime cannot run Ollama, PyTorch, or ChromaDB, so this
-version uses:
-  - keyword (TF-IDF) search over the files in rag-chat/data/
-  - an OpenAI-compatible LLM API set with LLM_BASE_URL, LLM_API_KEY, LLM_MODEL
+"""FastAPI RAG chatbot server.
 
 Endpoints:
-  GET  /              chat page (rag-chat/static/index.html)
-  GET  /api/docs      indexed documents
-  POST /api/chat      answer + sources
-  POST /api/upload    not available on Vercel (filesystem is read-only)
-  POST /api/reindex   not available on Vercel (filesystem is read-only)
+  GET  /              chat page (static/index.html)
+  POST /api/chat      answer + sources (text, source, chunk_index, score)
+  GET  /api/docs      indexed documents, chunk count, config
+  POST /api/upload    upload a document, save to data/, ingest it
+  POST /api/reindex   rebuild the index from data/
 """
-import math
+import contextlib
 import os
 import re
-from collections import Counter
+import sys
 from pathlib import Path
 from typing import List, Optional
 
+import chromadb
 import requests
-from fastapi import FastAPI
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from sentence_transformers import SentenceTransformer
 
-BASE_DIR = Path(__file__).resolve().parent
-STATIC_DIR = BASE_DIR / "rag-chat" / "static"
-DATA_DIR = BASE_DIR / "rag-chat" / "data"
+from ingest import (
+    COLLECTION_NAME,
+    DATA_DIR,
+    EMBEDDING_MODEL,
+    SUPPORTED_EXTS,
+    get_collection,
+    ingest_file,
+    run_ingestion,
+)
 
-TEXT_EXTS = (".txt", ".md", ".csv", ".log")
-CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "700"))
-CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "120"))
+load_dotenv()
+
+if getattr(sys, "frozen", False):
+    STATIC_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "static"
+else:
+    STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
+OLLAMA_NUM_GPU = os.getenv("OLLAMA_NUM_GPU", "").strip()
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", "")
+LLM_API_KEY = os.getenv("LLM_API_KEY", "")
+LLM_MODEL = os.getenv("LLM_MODEL", "")
 TOP_K = int(os.getenv("TOP_K", "3"))
 
-app = FastAPI(title="Docs Search")
+state = {"embedder": None, "collection": None}
+
+
+@contextlib.asynccontextmanager
+async def lifespan(app):
+    """Load the embedder and collection once at startup."""
+    state["embedder"] = SentenceTransformer(EMBEDDING_MODEL)
+    state["collection"] = get_collection()
+    yield
+
+
+app = FastAPI(title="Docs Search", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
-STOPWORDS = {
-    "a", "about", "after", "also", "an", "and", "are", "as", "at", "be",
-    "before", "but", "by", "can", "could", "did", "do", "does", "for", "from",
-    "has", "have", "he", "her", "his", "how", "i", "if", "in", "into", "is",
-    "it", "its", "just", "me", "more", "most", "my", "no", "not", "of", "on",
-    "only", "or", "our", "over", "she", "so", "some", "such", "than", "that",
-    "the", "their", "them", "then", "there", "these", "they", "this", "those",
-    "to", "very", "was", "we", "were", "what", "when", "where", "which", "who",
-    "why", "will", "with", "you", "your",
-}
-
-_index = None
 
 
 class ChatRequest(BaseModel):
@@ -57,147 +70,78 @@ class ChatRequest(BaseModel):
     history: List[dict] = []
 
 
-def normalize_whitespace(text):
-    return " ".join((text or "").split())
-
-
-def load_text(path):
-    """Read a .txt, .md, .csv, or .log file as plain text."""
-    if path.suffix.lower() == ".csv":
-        lines = []
-        with path.open("r", encoding="utf-8", errors="ignore", newline="") as fh:
-            for row in __import__("csv").reader(fh):
-                cells = [c.strip() for c in row if c and c.strip()]
-                if cells:
-                    lines.append(" | ".join(cells))
-        return "\n".join(lines)
-    return path.read_text(encoding="utf-8", errors="ignore")
-
-
-def split_text(text, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP):
-    """Split text into chunks on sentence and word boundaries with overlap."""
-    text = normalize_whitespace(text)
-    if not text:
-        return []
-    if len(text) <= chunk_size:
-        return [text]
-
-    units = re.split(r"(?<=[.!?])\s+", text)
-    parts = []
-    for unit in units:
-        if len(unit) <= chunk_size:
-            parts.append(unit)
-            continue
-        words = unit.split(" ")
-        cur = ""
-        for word in words:
-            if cur and len(cur) + 1 + len(word) > chunk_size:
-                parts.append(cur)
-                cur = word
-            else:
-                cur = f"{cur} {word}".strip()
-        if cur:
-            parts.append(cur)
-
-    chunks = []
-    current = ""
-    for part in parts:
-        candidate = f"{current} {part}".strip() if current else part
-        if len(candidate) <= chunk_size:
-            current = candidate
-            continue
-        if current:
-            chunks.append(current)
-            tail = ""
-            if overlap > 0:
-                tail = current[-overlap:]
-                space = tail.find(" ")
-                if space != -1:
-                    tail = tail[space + 1:]
-                tail = tail.strip()
-            combined = f"{tail} {part}".strip() if tail else part
-            current = combined if len(combined) <= chunk_size else part
-        else:
-            current = part
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-def tokenize(text):
-    words = re.findall(r"[a-z0-9]+", (text or "").lower())
-    return [w for w in words if len(w) > 1 and w not in STOPWORDS]
-
-
-def build_index():
-    """Load data files, split them into chunks, and score terms (TF-IDF)."""
-    chunks = []
-    if DATA_DIR.is_dir():
-        files = sorted(
-            p for p in DATA_DIR.iterdir()
-            if p.is_file() and p.suffix.lower() in TEXT_EXTS
-        )
-        for path in files:
-            for i, chunk in enumerate(split_text(load_text(path))):
-                chunks.append({
-                    "text": chunk,
-                    "source": path.name,
-                    "chunk_index": i,
-                    "tokens": tokenize(chunk),
-                })
-
-    total = len(chunks)
-    df = Counter()
-    for c in chunks:
-        df.update(set(c["tokens"]))
-    idf = {
-        term: math.log(1.0 + (total - n + 0.5) / (n + 0.5))
-        for term, n in df.items()
-    }
-    for c in chunks:
-        tf = Counter(c["tokens"])
-        weights = {t: (1.0 + math.log(n)) * idf.get(t, 0.0) for t, n in tf.items()}
-        c["weights"] = weights
-        c["norm"] = math.sqrt(sum(w * w for w in weights.values())) or 1.0
-    return {"chunks": chunks, "idf": idf}
-
-
-def get_index():
-    global _index
-    if _index is None:
-        _index = build_index()
-    return _index
-
-
 def retrieve(query, top_k=TOP_K):
     """Return the top_k chunks as dicts with text, source, chunk_index, score."""
-    index = get_index()
-    chunks = index["chunks"]
-    if not chunks:
+    embedder = state["embedder"]
+    collection = state["collection"]
+    count = collection.count()
+    if count == 0:
         return []
-    idf = index["idf"]
-    q_tokens = tokenize(query) or re.findall(r"[a-z0-9]+", query.lower())
-    if not q_tokens:
-        return []
-    q_tf = Counter(q_tokens)
-    q_weights = {t: (1.0 + math.log(n)) * idf.get(t, 0.0) for t, n in q_tf.items()}
-    q_norm = math.sqrt(sum(w * w for w in q_weights.values())) or 1.0
+    embedding = embedder.encode([query], normalize_embeddings=True).tolist()
+    result = collection.query(
+        query_embeddings=embedding,
+        n_results=min(top_k, count),
+        include=["documents", "metadatas", "distances"],
+    )
+    docs = result.get("documents", [[]])[0]
+    metas = result.get("metadatas", [[]])[0]
+    dists = result.get("distances", [[]])[0]
+    sources = []
+    for i, doc in enumerate(docs):
+        meta = metas[i] if i < len(metas) and metas[i] else {}
+        distance = float(dists[i]) if i < len(dists) else 1.0
+        sources.append({
+            "text": doc,
+            "source": meta.get("source", "unknown"),
+            "chunk_index": int(meta.get("chunk_index", i)),
+            "score": round(1.0 - distance, 4),
+        })
+    return sources
 
-    scored = []
-    for c in chunks:
-        dot = sum(q_weights.get(t, 0.0) * w for t, w in c["weights"].items())
-        score = dot / (q_norm * c["norm"])
-        scored.append((score, c))
-    scored.sort(key=lambda item: item[0], reverse=True)
-    return [
-        {
-            "text": c["text"],
-            "source": c["source"],
-            "chunk_index": c["chunk_index"],
-            "score": round(score, 4),
-        }
-        for score, c in scored[:top_k]
-    ]
+
+def call_ollama(messages):
+    options = {"temperature": 0.6}
+    if OLLAMA_NUM_GPU:
+        options["num_gpu"] = int(OLLAMA_NUM_GPU)
+    payload = {"model": OLLAMA_MODEL, "messages": messages, "stream": False, "options": options}
+    resp = requests.post(
+        OLLAMA_URL,
+        json=payload,
+        timeout=180,
+    )
+    resp.raise_for_status()
+    return resp.json()["message"]["content"]
+
+
+def call_openai_compatible(messages):
+    if not LLM_BASE_URL or not LLM_MODEL:
+        raise RuntimeError("LLM_BASE_URL and LLM_MODEL are not set.")
+    url = LLM_BASE_URL.rstrip("/") + "/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if LLM_API_KEY:
+        headers["Authorization"] = f"Bearer {LLM_API_KEY}"
+    resp = requests.post(
+        url,
+        headers=headers,
+        json={"model": LLM_MODEL, "messages": messages, "temperature": 0.6},
+        timeout=180,
+    )
+    resp.raise_for_status()
+    return resp.json()["choices"][0]["message"]["content"]
+
+
+def generate(messages):
+    """Use LLM_PROVIDER first, then fall back to the other provider."""
+    order = ["openai", "ollama"] if LLM_PROVIDER == "openai" else ["ollama", "openai"]
+    errors = []
+    for provider in order:
+        try:
+            if provider == "ollama":
+                return call_ollama(messages), "ollama"
+            return call_openai_compatible(messages), "openai-compatible"
+        except Exception as exc:
+            errors.append(f"{provider}: {exc}")
+    raise RuntimeError("No LLM available. " + " | ".join(errors))
 
 
 def build_messages(question, sources, history):
@@ -225,30 +169,6 @@ def build_messages(question, sources, history):
     return messages
 
 
-def call_llm(messages):
-    base_url = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").strip()
-    api_key = os.getenv("LLM_API_KEY", "").strip()
-    model = os.getenv("LLM_MODEL", "gpt-4o-mini").strip()
-    if not api_key:
-        raise RuntimeError(
-            "LLM_API_KEY is not set. Add LLM_API_KEY, LLM_BASE_URL, and LLM_MODEL "
-            "in the Vercel project environment variables."
-        )
-    url = base_url.rstrip("/") + "/chat/completions"
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}",
-    }
-    resp = requests.post(
-        url,
-        headers=headers,
-        json={"model": model, "messages": messages, "temperature": 0.6},
-        timeout=55,
-    )
-    resp.raise_for_status()
-    return resp.json()["choices"][0]["message"]["content"]
-
-
 @app.get("/")
 def index():
     return FileResponse(str(STATIC_DIR / "index.html"))
@@ -256,34 +176,45 @@ def index():
 
 @app.get("/api/docs")
 def docs():
-    index_data = get_index()
+    collection = state["collection"]
     counts = {}
-    for c in index_data["chunks"]:
-        counts[c["source"]] = counts.get(c["source"], 0) + 1
+    if collection.count() > 0:
+        data = collection.get(include=["metadatas"])
+        for meta in data.get("metadatas", []):
+            if meta and "source" in meta:
+                counts[meta["source"]] = counts.get(meta["source"], 0) + 1
     files = [{"source": name, "chunks": n} for name, n in sorted(counts.items())]
     return {
         "documents": files,
-        "total_chunks": len(index_data["chunks"]),
-        "embedding_model": "keyword search (hosted)",
-        "collection": "rag-chat/data",
+        "total_chunks": collection.count(),
+        "embedding_model": EMBEDDING_MODEL,
+        "collection": COLLECTION_NAME,
         "top_k": TOP_K,
     }
 
 
 @app.post("/api/upload")
-def upload():
-    return JSONResponse(
-        {"error": "Upload is not available in the hosted version. Run the app locally to add documents."},
-        status_code=501,
-    )
+async def upload(file: UploadFile = File(...)):
+    filename = Path(file.filename or "").name
+    if not filename:
+        return JSONResponse({"error": "Missing file name."}, status_code=400)
+    if Path(filename).suffix.lower() not in SUPPORTED_EXTS:
+        return JSONResponse(
+            {"error": f"Unsupported file type. Allowed: {', '.join(SUPPORTED_EXTS)}"},
+            status_code=400,
+        )
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    target = DATA_DIR / filename
+    content = await file.read()
+    target.write_bytes(content)
+    count = ingest_file(target, collection=state["collection"], embedder=state["embedder"])
+    return {"source": filename, "chunks": count}
 
 
 @app.post("/api/reindex")
 def reindex():
-    return JSONResponse(
-        {"error": "Reindex is not available in the hosted version. Run the app locally to rebuild the index."},
-        status_code=501,
-    )
+    summary = run_ingestion()
+    return summary
 
 
 @app.post("/api/chat")
@@ -295,8 +226,13 @@ def chat(req: ChatRequest):
             return {"answer": "Error: Missing question.", "sources": [], "provider": None}
         sources = retrieve(prompt, top_k=TOP_K)
         messages = build_messages(prompt, sources, req.history)
-        answer = call_llm(messages)
+        answer, provider = generate(messages)
         answer = re.sub(r"\n{3,}", "\n\n", answer.strip()).replace("**", "")
-        return {"answer": answer, "sources": sources, "provider": "openai-compatible"}
+        return {"answer": answer, "sources": sources, "provider": provider}
     except Exception as exc:
         return {"answer": f"Error: {exc}", "sources": sources, "provider": None}
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=8000)
